@@ -518,15 +518,22 @@
     return array.filter(Boolean);
   }
 
-  async function Queue(list, context, type) {
-    const count = list.length;
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-    // Delimits the end of our list, as Spotify may add new context tracks to the queue
-    list.push("spotify:delimiter");
+  // Spotify ignores updateContext for a context that isn't playing and reshuffles the one that is,
+  // so another context has to be started with play(), at our first track
+  async function startContext(context, first) {
+    await Spicetify.Player.playUri(context, {}, { skipTo: { uri: first } });
+    for (let i = 0; i < 25; i++) {
+      if (Spicetify.Platform.PlayerAPI.getState().item?.uri === first) return true;
+      await wait(200);
+    }
+    return false;
+  }
 
-    const { _queue, _client } = Spicetify.Platform.PlayerAPI._queue;
-    const { prevTracks, queueRevision } = _queue;
-
+  // Lowest level setQueue method from vendor~xpui.js. Right after a context starts our queue revision
+  // can be behind the player's, so check that the queue took and send it again if not
+  async function setQueue(list) {
     // Format tracks with default values
     const nextTracks = list.map((uri) => ({
       contextTrack: {
@@ -541,22 +548,49 @@
       provider: "context",
     }));
 
-    // Lowest level setQueue method from vendor~xpui.js
-    _client.setQueue({
-      nextTracks,
-      prevTracks,
-      queueRevision,
-    });
+    for (let i = 0; i < 5; i++) {
+      const { _queue, _client } = Spicetify.Platform.PlayerAPI._queue;
+      await _client
+        .setQueue({
+          nextTracks,
+          prevTracks: _queue.prevTracks,
+          queueRevision: _queue.queueRevision,
+        })
+        .catch(console.error);
+      await wait(400);
+      if (Spicetify.Platform.PlayerAPI._queue._queue.nextTracks?.[0]?.contextTrack?.uri === list[0]) return true;
+    }
+    return false;
+  }
 
-    if (context) {
-      const { sessionId } = Spicetify.Platform.PlayerAPI.getState();
-      Spicetify.Platform.PlayerAPI.updateContext(sessionId, {
-        uri: context,
-        url: `context://${context}`,
-      });
+  async function Queue(list, context, type) {
+    const count = list.length;
+
+    const playing = Spicetify.Platform.PlayerAPI.getState().context?.uri;
+    const started = !!context && context !== playing && (await startContext(context, list[0]));
+    if (started) list.shift();
+
+    // Delimits the end of our list, as Spotify may add new context tracks to the queue
+    list.push("spotify:delimiter");
+
+    if (list.length > 1 && !(await setQueue(list))) {
+      Spicetify.showNotification("Spotify didn't take the shuffled queue, try again", true);
+      artistFetchTypeCount.album = 0;
+      artistFetchTypeCount.single = 0;
+      return;
     }
 
-    Spicetify.Player.next();
+    if (!started) {
+      if (context) {
+        const { sessionId } = Spicetify.Platform.PlayerAPI.getState();
+        Spicetify.Platform.PlayerAPI.updateContext(sessionId, {
+          uri: context,
+          url: `context://${context}`,
+        });
+      }
+
+      Spicetify.Player.next();
+    }
 
     switch (type) {
       case Type.ARTIST:
